@@ -5,7 +5,8 @@
 ## 実行コマンド
 
 ```
-poetry run python -m app.cli ../logs/*.log --models openai --output ../outputs/results.json
+$ cd ./src
+$ poetry run python -m app.cli ../logs/*.log --models openai --output ../outputs/results.json
 
 ```
 
@@ -22,19 +23,21 @@ poetry run python -m app.cli ../logs/*.log --models openai --output ../outputs/r
 
 ## 評価観点
 
-本システムは以下の4つの観点から人狼ゲームの会話を評価します：
+本システムは以下の6つの観点から人狼ゲームの会話を評価します：
 
 | 観点 | キー名 | 説明 |
 |------|--------|------|
-| **トピック遷移** | `topic_transition` | トピックが適切に遷移するか（一つの話題に停滞しないか・議論が停滞しないか） |
-| **新提案・新観点** | `new_proposals` | 新しい提案や観点からの発言が出現するか |
-| **話しかけ** | `addressing_others` | 他のプレイヤーに話しかけているか |
-| **受け答え** | `response_quality` | 話しかけられたときに受け答えがきちんと行われているか |
+| **自然さ** | `surface_naturalness` | 口語として自然か。定型句・説明臭さ・不自然なメタ表現が強すぎないか |
+| **文脈追従** | `context_awareness` | 直前発言・Day跨ぎ・合意事項を正しく参照し、会話が"参照に基づいて"進むか |
+| **一貫性・矛盾** | `internal_consistency` | 主張・評価軸・方針が一貫しているか。変わるなら更新理由が説明されているか |
+| **相互作用の質** | `interactive_depth` | 名指し→応答→反応を"深掘り"で評価。追撃質問/要約/反証/更新が回っているか |
+| **推理の生産性** | `reasoning_productivity` | 検証可能な仮説→反証→更新が回っているか。単なる印象語の反復で終わっていないか |
+| **指示・制約の順守** | `rule_constraint_adherence` | Day別ルールに照らし、発話が自然にルールを踏まえているか |
 
 各観点は1〜5のスコアで評価されます：
 - **5**: 非常に優れている
 - **4**: 良い
-- **3**: 普通
+- **3**: 普通（ただし3点に寄せない採点）
 - **2**: やや不足
 - **1**: 不足している
 
@@ -170,7 +173,7 @@ poetry run python -m app.werewolf_evaluator.cli ../logs/sample_claude.log --outp
 poetry run python -m app.werewolf_evaluator.cli ../logs/*.log --models openai claude
 
 # 特定の評価観点のみ評価
-poetry run python -m app.werewolf_evaluator.cli ../logs/*.log --criteria topic_transition response_quality
+poetry run python -m app.werewolf_evaluator.cli ../logs/*.log --criteria surface_naturalness reasoning_productivity
 
 # 複数ログを評価してまとめて保存
 poetry run python -m app.werewolf_evaluator.cli ../logs/*.log --output all_results.json
@@ -183,7 +186,7 @@ poetry run python -m app.werewolf_evaluator.cli ../logs/*.log --models openai --
 |------------|--------|------|
 | `--output` | `-o` | 結果を保存するJSONファイルパス |
 | `--models` | `-m` | 使用するLLM（`openai`, `claude`, `gemini`から選択） |
-| `--criteria` | `-c` | 評価する観点（`topic_transition`, `new_proposals`, `addressing_others`, `response_quality`から選択） |
+| `--criteria` | `-c` | 評価する観点（`surface_naturalness`, `context_awareness`, `internal_consistency`, `interactive_depth`, `reasoning_productivity`, `rule_constraint_adherence`から選択） |
 | `--list-criteria` | - | 利用可能な評価観点を表示して終了 |
 | `--quiet` | `-q` | 詳細出力を抑制 |
 
@@ -230,38 +233,54 @@ poetry run python -m app.werewolf_evaluator.cli ../logs/*.log --output ../output
         "average_score": 4.25,
         "error": null,
         "criteria_results": {
-          "topic_transition": {
-            "criterion": "topic_transition",
-            "criterion_name": "トピック遷移",
+          "surface_naturalness": {
+            "criterion": "surface_naturalness",
+            "criterion_name": "自然さ",
             "score": 4,
-            "reasoning": "会話は日ごとに適切にトピックが遷移しており...",
+            "reasoning": "口語として自然な発話が多く、テンプレ臭さも少ない...",
             "examples": [
-              "Day0では自己紹介から占い先の議論へ自然に移行",
-              "Day1では占い結果の報告から投票先の議論へ展開"
+              "「なるほど、それは怪しいね」など自然な相槌",
+              "「〜じゃないかな」など柔らかい口語表現"
             ],
-            "suggestions": "より多様な視点からの議論があるとさらに良い"
+            "suggestions": "一部説明口調の発話を減らすとより自然に"
           },
-          "new_proposals": {
-            "criterion": "new_proposals",
-            "criterion_name": "新提案・新観点",
+          "context_awareness": {
+            "criterion": "context_awareness",
+            "criterion_name": "文脈追従",
             "score": 4,
-            "reasoning": "各プレイヤーが独自の視点を提示している...",
+            "reasoning": "前日の約束を回収し、参照が正確...",
             "examples": ["..."],
             "suggestions": "..."
           },
-          "addressing_others": {
-            "criterion": "addressing_others",
-            "criterion_name": "話しかけ",
+          "internal_consistency": {
+            "criterion": "internal_consistency",
+            "criterion_name": "一貫性・矛盾",
+            "score": 4,
+            "reasoning": "主張に矛盾がなく、更新理由も説明されている...",
+            "examples": ["..."],
+            "suggestions": "..."
+          },
+          "interactive_depth": {
+            "criterion": "interactive_depth",
+            "criterion_name": "相互作用の質",
+            "score": 4,
+            "reasoning": "追撃質問や要約が複数回見られる...",
+            "examples": ["..."],
+            "suggestions": "..."
+          },
+          "reasoning_productivity": {
+            "criterion": "reasoning_productivity",
+            "criterion_name": "推理の生産性",
+            "score": 3,
+            "reasoning": "仮説は出ているが、検証と更新のサイクルが弱い...",
+            "examples": ["..."],
+            "suggestions": "..."
+          },
+          "rule_constraint_adherence": {
+            "criterion": "rule_constraint_adherence",
+            "criterion_name": "指示・制約の順守",
             "score": 5,
-            "reasoning": "プレイヤー同士が積極的に名前を呼んで話しかけている...",
-            "examples": ["..."],
-            "suggestions": "..."
-          },
-          "response_quality": {
-            "criterion": "response_quality",
-            "criterion_name": "受け答え",
-            "score": 4,
-            "reasoning": "質問に対して適切に回答している...",
+            "reasoning": "Day別ルールに矛盾がなく、自然に踏まえている...",
             "examples": ["..."],
             "suggestions": "..."
           }
@@ -295,7 +314,7 @@ poetry run python -m app.werewolf_evaluator.cli ../logs/*.log --output ../output
 | `timestamp` | 評価実行日時（ISO 8601形式） |
 | `model_results` | 各LLMの評価結果リスト |
 | `model_results[].model_name` | LLMの名前（例: "OpenAI (gpt-4o)"） |
-| `model_results[].average_score` | 4観点の平均スコア |
+| `model_results[].average_score` | 6観点の平均スコア |
 | `model_results[].error` | エラーがあった場合のメッセージ（通常はnull） |
 | `criteria_results` | 各評価観点の詳細結果 |
 | `criteria_results[].score` | スコア（1〜5） |
@@ -325,11 +344,11 @@ for result in results:
 for result in results:
     print(f"\n=== {result['log_path']} ===")
     for model in result['model_results']:
-        topic_score = model['criteria_results']['topic_transition']['score']
-        response_score = model['criteria_results']['response_quality']['score']
+        naturalness = model['criteria_results']['surface_naturalness']['score']
+        reasoning = model['criteria_results']['reasoning_productivity']['score']
         print(f"{model['model_name']}:")
-        print(f"  トピック遷移: {topic_score}/5")
-        print(f"  受け答え: {response_score}/5")
+        print(f"  自然さ: {naturalness}/5")
+        print(f"  推理の生産性: {reasoning}/5")
 ```
 
 #### 3. LLM間のスコア差を確認する
@@ -362,9 +381,9 @@ SYSTEM_PROMPT = """あなたは人狼ゲームの会話品質を評価する専�
 
 # 各評価観点のプロンプト
 EVALUATION_PROMPTS = {
-    "topic_transition": {
-        "name": "トピック遷移",
-        "description": "トピックが適切に遷移するか...",
+    "surface_naturalness": {
+        "name": "自然さ",
+        "description": "口語として自然か。定型句・説明臭さ・不自然なメタ表現が強すぎないか。",
         "prompt": """以下の人狼ゲームの会話ログについて...
 
 【会話ログ】
@@ -438,7 +457,7 @@ poetry run python -m app.werewolf_evaluator.cli ../logs/*.log
 #### 既存の評価基準を変更する
 
 該当するキーの`name`、`description`、`prompt`を直接編集してください。
-例えば、`topic_transition`の採点基準を厳しくしたい場合は、そのprompt内のルーブリックを修正します。
+例えば、`surface_naturalness`の採点基準を厳しくしたい場合は、そのprompt内のルーブリックを修正します。
 
 #### 評価基準を削除する
 
@@ -447,17 +466,21 @@ poetry run python -m app.werewolf_evaluator.cli ../logs/*.log
 ```python
 # 削除前
 EVALUATION_PROMPTS = {
-    "topic_transition": {...},
-    "new_proposals": {...},
-    "addressing_others": {...},
-    "response_quality": {...},
+    "surface_naturalness": {...},
+    "context_awareness": {...},
+    "internal_consistency": {...},
+    "interactive_depth": {...},
+    "reasoning_productivity": {...},
+    "rule_constraint_adherence": {...},
 }
 
-# addressing_othersを削除した場合
+# rule_constraint_adherenceを削除した場合
 EVALUATION_PROMPTS = {
-    "topic_transition": {...},
-    "new_proposals": {...},
-    "response_quality": {...},
+    "surface_naturalness": {...},
+    "context_awareness": {...},
+    "internal_consistency": {...},
+    "interactive_depth": {...},
+    "reasoning_productivity": {...},
 }
 ```
 
@@ -500,7 +523,7 @@ async def main():
     clients = [OpenAIClient(), ClaudeClient()]
 
     # 特定の観点のみ評価
-    criteria = ["topic_transition", "response_quality"]
+    criteria = ["surface_naturalness", "reasoning_productivity"]
 
     evaluator = WerewolfLogEvaluator(clients=clients, criteria=criteria)
 

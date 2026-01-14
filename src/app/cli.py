@@ -34,7 +34,7 @@ Examples:
     python -m app.werewolf_evaluator.cli game.log --models openai claude
 
     # Evaluate specific criteria only
-    python -m app.werewolf_evaluator.cli game.log --criteria topic_transition new_proposals
+    python -m app.werewolf_evaluator.cli game.log --criteria surface_naturalness context_awareness
 
 Environment Variables:
     OPENAI_API_KEY      - API key for OpenAI
@@ -72,7 +72,8 @@ Environment Variables:
         nargs="+",
         choices=get_all_criteria(),
         default=None,
-        help="Specify which criteria to evaluate. Default: all.",
+        help="Specify which criteria to include in output. Default: all. "
+             "Note: All criteria are evaluated in a single API call.",
     )
     parser.add_argument(
         "--list-criteria",
@@ -84,6 +85,13 @@ Environment Variables:
         "-q",
         action="store_true",
         help="Suppress detailed output.",
+    )
+    parser.add_argument(
+        "--max-retries",
+        "-r",
+        type=int,
+        default=3,
+        help="Maximum retry attempts for incomplete responses (default: 3).",
     )
 
     return parser.parse_args()
@@ -170,6 +178,7 @@ async def main_async(args: argparse.Namespace) -> int:
     evaluator = WerewolfLogEvaluator(
         clients=clients,
         criteria=args.criteria,
+        max_retries=args.max_retries,
     )
 
     # Run evaluation

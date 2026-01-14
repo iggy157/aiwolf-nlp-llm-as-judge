@@ -1,8 +1,9 @@
 """
 Main evaluator for werewolf game logs.
+
+New architecture: Single API call evaluates all 6 criteria at once.
 """
 
-import asyncio
 import json
 import re
 from dataclasses import dataclass, field
@@ -21,16 +22,27 @@ from .prompts import (
 
 
 @dataclass
+class Violation:
+    """A single rule violation."""
+
+    day: str
+    speaker: str
+    quote: str
+    violation_type: str
+    why: str
+
+
+@dataclass
 class CriterionResult:
     """Result for a single evaluation criterion."""
 
     criterion: str
     criterion_name: str
-    score: float
+    score: int
     reasoning: str
-    examples: list[str] = field(default_factory=list)
+    evidence: list[str] = field(default_factory=list)
     suggestions: str = ""
-    raw_response: str = ""
+    violations: list[Violation] | None = None  # Only for rule_constraint_adherence
 
 
 @dataclass
@@ -38,9 +50,12 @@ class ModelEvaluationResult:
     """Evaluation results from a single model."""
 
     model_name: str
+    game_id: str = ""
+    facts_summary: list[str] = field(default_factory=list)
     criteria_results: dict[str, CriterionResult] = field(default_factory=dict)
     average_score: float = 0.0
     error: str | None = None
+    raw_response: str = ""
 
 
 @dataclass
@@ -65,16 +80,32 @@ class LogEvaluationResult:
             "model_results": [
                 {
                     "model_name": mr.model_name,
+                    "game_id": mr.game_id,
+                    "facts_summary": mr.facts_summary,
                     "average_score": mr.average_score,
                     "error": mr.error,
                     "criteria_results": {
                         k: {
-                            "criterion": v.criterion,
-                            "criterion_name": v.criterion_name,
                             "score": v.score,
                             "reasoning": v.reasoning,
-                            "examples": v.examples,
+                            "evidence": v.evidence,
                             "suggestions": v.suggestions,
+                            **(
+                                {
+                                    "violations": [
+                                        {
+                                            "day": viol.day,
+                                            "speaker": viol.speaker,
+                                            "quote": viol.quote,
+                                            "violation_type": viol.violation_type,
+                                            "why": viol.why,
+                                        }
+                                        for viol in v.violations
+                                    ]
+                                }
+                                if v.violations is not None
+                                else {}
+                            ),
                         }
                         for k, v in mr.criteria_results.items()
                     },
@@ -91,6 +122,7 @@ class WerewolfLogEvaluator:
         self,
         clients: list[BaseLLMClient] | None = None,
         criteria: list[str] | None = None,
+        max_retries: int = 3,
     ):
         """
         Initialize the evaluator.
@@ -98,9 +130,13 @@ class WerewolfLogEvaluator:
         Args:
             clients: List of LLM clients to use. If None, uses all available clients.
             criteria: List of criteria to evaluate. If None, uses all criteria.
+                     Note: With the new single-call architecture, all criteria are
+                     always evaluated together, but this can filter the output.
+            max_retries: Maximum number of retry attempts when response is incomplete.
         """
         self.clients = clients if clients is not None else get_all_clients()
         self.criteria = criteria if criteria is not None else get_all_criteria()
+        self.max_retries = max_retries
 
         if not self.clients:
             raise ValueError(
@@ -109,6 +145,75 @@ class WerewolfLogEvaluator:
                 "  - ANTHROPIC_API_KEY for Claude\n"
                 "  - GOOGLE_API_KEY for Gemini"
             )
+
+    def _normalize_results(self, result: ModelEvaluationResult) -> None:
+        """
+        Normalize and validate evaluation results for consistency.
+
+        This method:
+        1. Recalculates average_score from all 6 criteria
+        2. Fixes rule_constraint_adherence score based on violation count
+        3. Cleans up invalid violations (e.g., "not a violation" entries)
+        """
+        # Fix rule_constraint_adherence if present
+        if "rule_constraint_adherence" in result.criteria_results:
+            rule_result = result.criteria_results["rule_constraint_adherence"]
+
+            # Clean up violations: remove entries that aren't actual violations
+            if rule_result.violations is not None:
+                # Filter out invalid violations
+                valid_violations = [
+                    v for v in rule_result.violations
+                    if not any(
+                        invalid_phrase in (v.why or "").lower()
+                        for invalid_phrase in [
+                            "違反ではない",
+                            "違反に該当しない",
+                            "違反なし",
+                            "not a violation",
+                            "is not a violation",
+                        ]
+                    )
+                    and v.quote  # Must have a quote
+                    and v.violation_type  # Must have a type
+                ]
+
+                # Also filter out Day2+ violations that use Day1_attack_claim
+                valid_violations = [
+                    v for v in valid_violations
+                    if not (
+                        v.violation_type == "Day1_attack_claim"
+                        and v.day
+                        and not v.day.startswith("Day0")
+                        and not v.day.startswith("Day1")
+                    )
+                ]
+
+                rule_result.violations = valid_violations if valid_violations else []
+
+            # Recalculate score based on violation count V
+            violations = rule_result.violations or []
+            v_count = len(violations)
+
+            if v_count == 0:
+                corrected_score = 5
+            elif v_count == 1:
+                corrected_score = 4
+            elif v_count == 2:
+                corrected_score = 3
+            elif v_count <= 4:
+                corrected_score = 2
+            else:
+                corrected_score = 1
+
+            rule_result.score = corrected_score
+
+        # Recalculate average_score from all criteria
+        valid_scores = [
+            cr.score for cr in result.criteria_results.values() if cr.score > 0
+        ]
+        if valid_scores:
+            result.average_score = round(sum(valid_scores) / len(valid_scores), 2)
 
     def _parse_json_response(self, response: str) -> dict[str, Any]:
         """Parse JSON from LLM response, handling potential formatting issues."""
@@ -122,73 +227,198 @@ class WerewolfLogEvaluator:
 
         # If parsing fails, return a default structure
         return {
-            "score": 3,
-            "reasoning": response,
-            "examples": [],
-            "suggestions": "",
+            "model_name": "LLM-as-Judge",
+            "game_id": "",
+            "facts_summary": [],
+            "average_score": 0.0,
+            "criteria_results": {},
         }
 
-    async def _evaluate_criterion(
-        self,
-        client: BaseLLMClient,
-        criterion: str,
-        conversation: str,
+    def _is_response_complete(self, parsed: dict[str, Any]) -> bool:
+        """
+        Check if the parsed response has all required criteria evaluated.
+
+        Returns True if all criteria have valid evaluations (not default/empty).
+        """
+        criteria_data = parsed.get("criteria_results", {})
+
+        # Check if all required criteria are present
+        for criterion in self.criteria:
+            if criterion not in criteria_data:
+                return False
+
+            crit_result = criteria_data[criterion]
+
+            # Check for signs of incomplete evaluation
+            # 1. Missing or empty evidence
+            evidence = crit_result.get("evidence", [])
+            if not evidence or len(evidence) < 2:
+                return False
+
+            # 2. Default/placeholder reasoning
+            reasoning = crit_result.get("reasoning", "")
+            if not reasoning or "not evaluated" in reasoning.lower():
+                return False
+
+            # 3. Missing score
+            if "score" not in crit_result:
+                return False
+
+        return True
+
+    def _parse_criterion_result(
+        self, criterion: str, data: dict[str, Any]
     ) -> CriterionResult:
-        """Evaluate a single criterion using a single client."""
-        prompt = get_evaluation_prompt(criterion, conversation)
+        """Parse a single criterion result from the response."""
         criterion_info = get_criterion_info(criterion)
 
-        try:
-            response = await client.evaluate(prompt, SYSTEM_PROMPT)
-            parsed = self._parse_json_response(response)
+        violations = None
+        if criterion == "rule_constraint_adherence" and "violations" in data:
+            violations = [
+                Violation(
+                    day=v.get("day", ""),
+                    speaker=v.get("speaker", ""),
+                    quote=v.get("quote", ""),
+                    violation_type=v.get("violation_type", ""),
+                    why=v.get("why", ""),
+                )
+                for v in data.get("violations", [])
+            ]
 
-            return CriterionResult(
-                criterion=criterion,
-                criterion_name=criterion_info["name"],
-                score=float(parsed.get("score", 3)),
-                reasoning=parsed.get("reasoning", ""),
-                examples=parsed.get("examples", []),
-                suggestions=parsed.get("suggestions", ""),
-                raw_response=response,
-            )
-        except Exception as e:
-            return CriterionResult(
-                criterion=criterion,
-                criterion_name=criterion_info["name"],
-                score=0,
-                reasoning=f"Error during evaluation: {str(e)}",
-                raw_response="",
-            )
+        return CriterionResult(
+            criterion=criterion,
+            criterion_name=criterion_info["name"],
+            score=int(data.get("score", 3)),
+            reasoning=data.get("reasoning", ""),
+            evidence=data.get("evidence", []),
+            suggestions=data.get("suggestions", ""),
+            violations=violations,
+        )
+
+    def _get_missing_criteria(self, parsed: dict[str, Any]) -> list[str]:
+        """Get list of criteria that are missing or incomplete in the response."""
+        missing = []
+        criteria_data = parsed.get("criteria_results", {})
+
+        for criterion in self.criteria:
+            if criterion not in criteria_data:
+                missing.append(criterion)
+                continue
+
+            crit_result = criteria_data[criterion]
+            evidence = crit_result.get("evidence", [])
+            reasoning = crit_result.get("reasoning", "")
+
+            if (
+                not evidence
+                or len(evidence) < 2
+                or not reasoning
+                or "not evaluated" in reasoning.lower()
+                or "score" not in crit_result
+            ):
+                missing.append(criterion)
+
+        return missing
 
     async def _evaluate_with_model(
         self,
         client: BaseLLMClient,
         conversation: str,
+        log_path: str = "",
     ) -> ModelEvaluationResult:
-        """Evaluate all criteria using a single model."""
+        """Evaluate all criteria using a single model in one API call with retry."""
         result = ModelEvaluationResult(model_name=client.get_model_name())
+        prompt = get_evaluation_prompt(conversation)
 
-        try:
-            # Evaluate all criteria concurrently
-            tasks = [
-                self._evaluate_criterion(client, criterion, conversation)
-                for criterion in self.criteria
+        last_error = None
+        best_parsed = None
+        best_missing_count = len(self.criteria) + 1  # Worst case
+
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = await client.evaluate(prompt, SYSTEM_PROMPT)
+                result.raw_response = response
+
+                parsed = self._parse_json_response(response)
+                missing = self._get_missing_criteria(parsed)
+
+                # Track best response (fewest missing criteria)
+                if len(missing) < best_missing_count:
+                    best_missing_count = len(missing)
+                    best_parsed = parsed
+
+                # If complete, use this response
+                if not missing:
+                    break
+
+                # Log retry attempt
+                if attempt < self.max_retries:
+                    print(
+                        f"  [{client.get_model_name()}] Incomplete response "
+                        f"(missing: {missing}), retrying ({attempt + 1}/{self.max_retries})..."
+                    )
+
+            except Exception as e:
+                last_error = e
+                if attempt < self.max_retries:
+                    print(
+                        f"  [{client.get_model_name()}] Error: {e}, "
+                        f"retrying ({attempt + 1}/{self.max_retries})..."
+                    )
+
+        # Use best response we got
+        if best_parsed is not None:
+            parsed = best_parsed
+
+            # Extract top-level fields
+            result.game_id = parsed.get("game_id", log_path)
+            result.facts_summary = parsed.get("facts_summary", [])
+
+            # Parse criteria results
+            criteria_data = parsed.get("criteria_results", {})
+            for criterion in self.criteria:
+                if criterion in criteria_data:
+                    crit_result = criteria_data[criterion]
+                    evidence = crit_result.get("evidence", [])
+                    reasoning = crit_result.get("reasoning", "")
+
+                    # Only use if actually evaluated
+                    if (
+                        evidence
+                        and len(evidence) >= 2
+                        and reasoning
+                        and "not evaluated" not in reasoning.lower()
+                    ):
+                        result.criteria_results[criterion] = (
+                            self._parse_criterion_result(criterion, crit_result)
+                        )
+                        continue
+
+                # Mark as failed evaluation with error
+                criterion_info = get_criterion_info(criterion)
+                result.criteria_results[criterion] = CriterionResult(
+                    criterion=criterion,
+                    criterion_name=criterion_info["name"],
+                    score=0,  # 0 indicates evaluation failure
+                    reasoning=f"EVALUATION_FAILED: Model did not evaluate this criterion after {self.max_retries + 1} attempts",
+                    evidence=[],
+                    suggestions="",
+                )
+
+            # Normalize results: fix violations, recalculate V-based score, recalculate average
+            self._normalize_results(result)
+
+            # Add error if some criteria failed
+            failed_criteria = [
+                c for c, r in result.criteria_results.items() if r.score == 0
             ]
-            criterion_results = await asyncio.gather(*tasks)
+            if failed_criteria:
+                result.error = f"Failed to evaluate: {', '.join(failed_criteria)}"
 
-            # Store results
-            for cr in criterion_results:
-                result.criteria_results[cr.criterion] = cr
-
-            # Calculate average score (excluding errors with score 0)
-            valid_scores = [
-                cr.score for cr in criterion_results if cr.score > 0
-            ]
-            if valid_scores:
-                result.average_score = sum(valid_scores) / len(valid_scores)
-
-        except Exception as e:
-            result.error = str(e)
+        elif last_error is not None:
+            result.error = str(last_error)
+        else:
+            result.error = "No valid response received"
 
         return result
 
@@ -202,6 +432,8 @@ class WerewolfLogEvaluator:
         Returns:
             LogEvaluationResult containing evaluations from all models
         """
+        import asyncio
+
         parser = WerewolfLogParser(log_path)
         conversation = parser.get_conversation_text()
         game_summary = parser.get_game_summary()
@@ -213,7 +445,7 @@ class WerewolfLogEvaluator:
 
         # Evaluate with all models concurrently
         tasks = [
-            self._evaluate_with_model(client, conversation)
+            self._evaluate_with_model(client, conversation, str(log_path))
             for client in self.clients
         ]
         model_results = await asyncio.gather(*tasks)
@@ -234,6 +466,8 @@ class WerewolfLogEvaluator:
         Returns:
             List of LogEvaluationResult for each log file
         """
+        import asyncio
+
         tasks = [self.evaluate_log(path) for path in log_paths]
         return await asyncio.gather(*tasks)
 
@@ -272,6 +506,20 @@ class WerewolfLogEvaluator:
                 continue
 
             print(f"Average Score: {model_result.average_score:.2f}/5.0")
+
+            if model_result.facts_summary:
+                print("\nFacts Summary:")
+                for fact in model_result.facts_summary:
+                    print(f"  - {fact}")
+
             for criterion, cr in model_result.criteria_results.items():
                 print(f"\n  [{cr.criterion_name}] Score: {cr.score}/5")
-                print(f"    {cr.reasoning[:100]}...")
+                # Truncate reasoning if too long
+                reasoning_display = cr.reasoning[:150] + "..." if len(cr.reasoning) > 150 else cr.reasoning
+                print(f"    Reasoning: {reasoning_display}")
+
+                if cr.evidence:
+                    print(f"    Evidence: {len(cr.evidence)} items")
+
+                if cr.violations:
+                    print(f"    Violations: {len(cr.violations)} found")
